@@ -1,0 +1,25 @@
+[Unit]
+Description=TrackMate Host Shutdown Daemon (for ESP32 Remote Power Switch)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+EnvironmentFile=-/etc/trackmate/power-daemon.env
+ExecStart=/usr/bin/python3 /usr/local/bin/trackmate_power_daemon.py
+Restart=on-failure
+RestartSec=5
+
+# Hardening note: NoNewPrivileges must stay false so `sudo -n /usr/sbin/shutdown -h now`
+# can use setuid with the single-command /etc/sudoers.d/trackmate-poweroff rule.
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

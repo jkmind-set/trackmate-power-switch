@@ -1,0 +1,8 @@
+# Scoped sudoers rule for TrackMate host shutdown daemon.
+# Grants user `pi` passwordless execution of ONLY `/usr/sbin/shutdown -h now`.
+#
+# Validate & install on the Pi when ready (do NOT deploy before bench testing):
+#   sudo visudo -cf sudoers.trackmate-poweroff
+#   sudo install -m 0440 -o root -g root sudoers.trackmate-poweroff /etc/sudoers.d/trackmate-poweroff
+
+pi ALL=(root) NOPASSWD: /usr/sbin/shutdown -h now

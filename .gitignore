@@ -1,0 +1,23 @@
+# Local secrets — NEVER commit
+firmware/include/secrets.h
+pi/power-daemon.env
+*.token
+*.pem
+*.key
+
+# PlatformIO / Arduino build outputs
+firmware/.pio/
+firmware/.vscode/
+.pio/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*~
