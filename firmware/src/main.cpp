@@ -76,6 +76,7 @@ static bool gNtpConfigured = false;
 static bool gPendingHardOff = false;
 static bool gShutdownIsLowBattery = false;
 static bool gLowBattEscalatedSent = false;
+static uint8_t gConsecutivePiDownPolls = 0;
 static bool gLowBattWarnSent = false;
 static bool gLowBattShutdownTriggered = false;
 
@@ -180,6 +181,7 @@ static void setRelayState(bool closed, const char* reason) {
   gPendingHardOff = false;
   gShutdownIsLowBattery = false;
   gLowBattEscalatedSent = false;
+  gConsecutivePiDownPolls = 0;
 
   if (!closed) {
     gLowBattShutdownTriggered = false;
@@ -389,14 +391,18 @@ static bool pollPowerDaemonHealth() {
   return gPi.powerDaemonReachable;
 }
 
-static bool postAuthenticated(uint16_t port, const char* path, int* outCode = nullptr) {
+static bool postAuthenticated(
+    uint16_t port,
+    const char* path,
+    const char* bearerToken,
+    int* outCode = nullptr) {
   if (WiFi.status() != WL_CONNECTED) return false;
 
   HTTPClient http;
   http.setTimeout(kHttpTimeoutMs);
   if (!http.begin(makeUrl(port, path))) return false;
 
-  http.addHeader("Authorization", String("Bearer ") + TRACKMATE_API_TOKEN);
+  http.addHeader("Authorization", String("Bearer ") + bearerToken);
   http.addHeader("Content-Type", "application/json");
   const int code = http.POST("{}");
   http.end();
@@ -406,15 +412,16 @@ static bool postAuthenticated(uint16_t port, const char* path, int* outCode = nu
 
 static bool sendBridgeStop() {
   int code = 0;
-  const bool ok = postAuthenticated(TRACKMATE_BRIDGE_PORT, "/api/stop", &code);
+  const bool ok =
+      postAuthenticated(TRACKMATE_BRIDGE_PORT, "/api/stop", TRACKMATE_API_TOKEN, &code);
   Serial.printf("[BRIDGE] POST /api/stop -> HTTP %d\n", code);
   return ok;
 }
 
 static bool requestPiHostShutdown() {
   int code = 0;
-  const bool ok =
-      postAuthenticated(TRACKMATE_POWER_DAEMON_PORT, "/api/power/shutdown", &code);
+  const bool ok = postAuthenticated(
+      TRACKMATE_POWER_DAEMON_PORT, "/api/power/shutdown", TRACKMATE_POWER_TOKEN, &code);
   Serial.printf("[PI] POST /api/power/shutdown -> HTTP %d\n", code);
   return ok;
 }
@@ -438,9 +445,45 @@ static void beginGracefulShutdown(
     return;
   }
 
+  // If a shutdown is already in progress, NEVER reset the timer or clear the
+  // low-battery pack-saver flag! Only an explicit hard_off can escalate out
+  // of waiting/settling.
+  if (gFsmState == PowerState::kStoppingMotors ||
+      gFsmState == PowerState::kWaitingPiShutdown ||
+      gFsmState == PowerState::kSettlingPiHalt) {
+    gShutdownIsLowBattery = gShutdownIsLowBattery || isLowBattery;
+    if (!hardCutAfterStop) {
+      Serial.printf(
+          "[FSM] Shutdown already in progress (%s, low_batt=%d) — ignoring duplicate '%s'\n",
+          fsmStateName(gFsmState), gShutdownIsLowBattery ? 1 : 0, reason);
+      publishState();
+      return;
+    }
+    if (gFsmState == PowerState::kStoppingMotors) {
+      gPendingHardOff = true;
+      Serial.println("[FSM] Escalated in-progress standstill wait to hard_off");
+      publishState();
+      return;
+    }
+    // Explicit hard_off while already waiting/settling: verify standstill first.
+    gPendingHardOff = true;
+    pollTrackMateBridge();
+    if (isTrackMateDriving()) {
+      sendBridgeStop();
+      gFsmState = PowerState::kStoppingMotors;
+      gFsmEnteredAtMs = millis();
+      publishState();
+      return;
+    }
+    setRelayState(false, "hard_off_during_shutdown");
+    publishEvent("shutdown_complete", "hard_off");
+    return;
+  }
+
   gPendingHardOff = hardCutAfterStop;
   gShutdownIsLowBattery = isLowBattery;
   gLowBattEscalatedSent = false;
+  gConsecutivePiDownPolls = 0;
   publishEvent("shutdown_started", reason);
 
   // Always check bridge nav state first — NEVER open relay while motors drive.
@@ -462,11 +505,11 @@ static void beginGracefulShutdown(
 
   // Request clean OS shutdown from host power daemon (:8091).
   if (!requestPiHostShutdown()) {
-    // If Pi host daemon is already unreachable AND bridge is unreachable, the
-    // Pi may already be powered off — wait briefly in settle phase rather than
-    // looping forever.
+    // If Wi-Fi is UP and both Pi endpoints are already unreachable, the Pi is
+    // already powered off — wait briefly in settle phase before opening relay.
     pollPowerDaemonHealth();
-    if (!gPi.bridgeReachable && !gPi.powerDaemonReachable) {
+    if (WiFi.status() == WL_CONNECTED &&
+        !gPi.bridgeReachable && !gPi.powerDaemonReachable) {
       Serial.println("[FSM] Pi already unreachable — entering halt settle");
       gFsmState = PowerState::kSettlingPiHalt;
       gFsmEnteredAtMs = millis();
@@ -529,13 +572,29 @@ static void stepShutdownFsm() {
   }
 
   if (gFsmState == PowerState::kWaitingPiShutdown) {
+    const bool wifiUp = (WiFi.status() == WL_CONNECTED);
     const bool anyAlive = gPi.bridgeReachable || gPi.powerDaemonReachable;
-    if (!anyAlive) {
-      Serial.println("[FSM] Pi heartbeat stopped — waiting settle delay before opening relay");
-      gFsmState = PowerState::kSettlingPiHalt;
-      gFsmEnteredAtMs = now;
-      publishState();
-      return;
+
+    // Only accept heartbeat loss as "Pi halted" when Wi-Fi is UP (otherwise a
+    // Wi-Fi drop on the ESP32 looks indistinguishable from a halted Pi), AND
+    // after kMinPiShutdownWaitMs with consecutive unreachable polls.
+    if (wifiUp && !anyAlive) {
+      if (elapsed >= kMinPiShutdownWaitMs) {
+        if (gConsecutivePiDownPolls < 255) gConsecutivePiDownPolls++;
+        if (gConsecutivePiDownPolls >= kPiDownConsecutivePolls) {
+          Serial.println(
+              "[FSM] Pi heartbeat confirmed stopped (Wi-Fi up) — entering halt settle");
+          gFsmState = PowerState::kSettlingPiHalt;
+          gFsmEnteredAtMs = now;
+          publishState();
+          return;
+        }
+      }
+    } else {
+      gConsecutivePiDownPolls = 0;
+      if (!wifiUp) {
+        Serial.println("[FSM] Wi-Fi down during shutdown wait — holding relay until link recovers");
+      }
     }
 
     if (elapsed >= kPiShutdownTimeoutMs) {
@@ -572,6 +631,15 @@ static void stepShutdownFsm() {
   }
 
   if (gFsmState == PowerState::kSettlingPiHalt) {
+    // If Wi-Fi is up and the Pi responds again during settle, abort settle!
+    if (WiFi.status() == WL_CONNECTED &&
+        (gPi.bridgeReachable || gPi.powerDaemonReachable)) {
+      Serial.println("[FSM] Pi responded again during settle — returning to wait");
+      gConsecutivePiDownPolls = 0;
+      gFsmState = PowerState::kWaitingPiShutdown;
+      publishState();
+      return;
+    }
     if (elapsed >= kPiHaltSettleMs) {
       setRelayState(false, "graceful_shutdown_complete");
       publishEvent("shutdown_complete", "graceful");

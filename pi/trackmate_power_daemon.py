@@ -34,6 +34,7 @@ DEFAULT_BIND = '0.0.0.0'
 DEFAULT_PORT = 8091
 DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8090'
 DEFAULT_TOKEN_FILE = '/etc/trackmate/power_token'
+DEFAULT_BRIDGE_TOKEN_FILE = '/etc/trackmate/bridge_token'
 DEFAULT_CONTAINER = 'MentorPi'
 DEFAULT_SHUTDOWN_CMD = ('sudo', '-n', '/usr/sbin/shutdown', '-h', 'now')
 MAX_BODY_BYTES = 16384
@@ -122,6 +123,7 @@ class ShutdownCoordinator:
         self,
         *,
         token: str,
+        bridge_token: str = '',
         bridge_url: str = DEFAULT_BRIDGE_URL,
         container_name: str = DEFAULT_CONTAINER,
         shutdown_cmd: tuple[str, ...] = DEFAULT_SHUTDOWN_CMD,
@@ -131,6 +133,8 @@ class ShutdownCoordinator:
         reply_grace_s: float = 0.5,
     ) -> None:
         self.token = token
+        # Dedicated bridge token for POST /api/stop (falls back to daemon token if unset).
+        self.bridge_token = bridge_token or token
         self.bridge_url = bridge_url.rstrip('/')
         self.container_name = container_name
         self.shutdown_cmd = shutdown_cmd
@@ -207,7 +211,7 @@ class ShutdownCoordinator:
 
         log.warning('TrackMate reported moving before shutdown; sending /api/stop')
         self._record('bridge_stop_sent')
-        _http_json('POST', f'{self.bridge_url}/api/stop', token=self.token, timeout=2.0)
+        _http_json('POST', f'{self.bridge_url}/api/stop', token=self.bridge_token, timeout=2.0)
 
         deadline = time.monotonic() + self.standstill_timeout_s
         while time.monotonic() < deadline:
@@ -379,6 +383,10 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get('TRACKMATE_POWER_TOKEN_FILE', DEFAULT_TOKEN_FILE),
     )
     p.add_argument(
+        '--bridge-token-file',
+        default=os.environ.get('TRACKMATE_BRIDGE_TOKEN_FILE', DEFAULT_BRIDGE_TOKEN_FILE),
+    )
+    p.add_argument(
         '--container',
         default=os.environ.get('TRACKMATE_DOCKER_CONTAINER', DEFAULT_CONTAINER),
     )
@@ -398,6 +406,9 @@ def main() -> None:
     )
     args = parse_args()
     token = load_token(args.token_file, os.environ.get('TRACKMATE_POWER_TOKEN', ''))
+    bridge_token = load_token(
+        args.bridge_token_file, os.environ.get('TRACKMATE_BRIDGE_TOKEN', '')
+    )
     if not token:
         log.warning(
             'No token loaded from %s or TRACKMATE_POWER_TOKEN; POST /api/power/shutdown will reject all requests (fail-closed).',
@@ -406,6 +417,7 @@ def main() -> None:
 
     coordinator = ShutdownCoordinator(
         token=token,
+        bridge_token=bridge_token,
         bridge_url=args.bridge_url,
         container_name=args.container,
         dry_run=args.dry_run,

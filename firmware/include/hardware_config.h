@@ -101,6 +101,14 @@ constexpr uint32_t kMotorStopTimeoutMs = 10000;
 // Max wait for Pi heartbeat to drop after requesting graceful shutdown.
 constexpr uint32_t kPiShutdownTimeoutMs = 60000;
 
+// Minimum elapsed time after requesting Pi shutdown before heartbeat loss can
+// count as "Pi halted" (guards against transient Wi-Fi/container blips).
+constexpr uint32_t kMinPiShutdownWaitMs = 15000;
+
+// Require consecutive unreachable polls (while Wi-Fi is CONNECTED) before
+// transitioning from kWaitingPiShutdown -> kSettlingPiHalt.
+constexpr uint8_t kPiDownConsecutivePolls = 2;
+
 // Extra settle delay AFTER Pi HTTP endpoints stop answering so the Pi 5 kernel
 // finishes syncing filesystems and halting before the relay cuts battery power.
 constexpr uint32_t kPiHaltSettleMs = 6000;

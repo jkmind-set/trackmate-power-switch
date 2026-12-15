@@ -28,14 +28,17 @@ TrackMate's existing ROS 2 HTTP bridge (`trackmate_api` on port `8090`) runs **i
    sudo install -m 0755 -o root -g root pi/trackmate_power_daemon.py /usr/local/bin/trackmate_power_daemon.py
    ```
 
-2. **Provision the token outside Git** (reuse TrackMate's existing API token or generate a dedicated one):
+2. **Provision a dedicated power token outside Git** (kept separate from the ROS bridge token to limit blast radius if one leaks):
    ```bash
    sudo install -d -m 0750 -o pi -g pi /etc/trackmate
-   # Option A — copy existing token inside MentorPi without printing it:
-   docker exec -u ubuntu MentorPi cat /home/ubuntu/.trackmate_api_token | sudo tee /etc/trackmate/power_token >/dev/null
-   sudo chown pi:pi /etc/trackmate/power_token
-   sudo chmod 0600 /etc/trackmate/power_token
+   # Generate a dedicated 48-char hex token for POST /api/power/shutdown:
+   openssl rand -hex 24 | sudo tee /etc/trackmate/power_token >/dev/null
+   # Optional: mirror the bridge token so local /api/stop defense-in-depth can auth to :8090:
+   docker exec -u ubuntu MentorPi cat /home/ubuntu/.trackmate_api_token | sudo tee /etc/trackmate/bridge_token >/dev/null
+   sudo chown pi:pi /etc/trackmate/power_token /etc/trackmate/bridge_token
+   sudo chmod 0600 /etc/trackmate/power_token /etc/trackmate/bridge_token
    ```
+   *(Paste the generated `/etc/trackmate/power_token` into `TRACKMATE_POWER_TOKEN` in your local gitignored `firmware/include/secrets.h`, and keep `TRACKMATE_API_TOKEN` set to the bridge token.)*
 
 3. **Install the environment file**:
    ```bash

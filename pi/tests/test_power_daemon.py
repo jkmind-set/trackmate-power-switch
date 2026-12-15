@@ -17,6 +17,7 @@ class _FakeBridgeState:
     def __init__(self, moving: bool = False) -> None:
         self.moving = moving
         self.stop_called = False
+        self.last_stop_auth = ''
 
 
 def _start_fake_bridge(state: _FakeBridgeState) -> tuple[ThreadingHTTPServer, str]:
@@ -39,6 +40,7 @@ def _start_fake_bridge(state: _FakeBridgeState) -> tuple[ThreadingHTTPServer, st
         def do_POST(self):
             if self.path == '/api/stop':
                 state.stop_called = True
+                state.last_stop_auth = self.headers.get('Authorization', '')
                 state.moving = False
                 body = json.dumps({'ok': True, 'message': 'E-STOP'}).encode()
                 self.send_response(200)
@@ -114,7 +116,8 @@ class PowerDaemonTests(unittest.TestCase):
         bridge_state = _FakeBridgeState(moving=True)
         bridge_srv, bridge_url = _start_fake_bridge(bridge_state)
         coord = daemon.ShutdownCoordinator(
-            token='test-secret-token',
+            token='dedicated-power-token',
+            bridge_token='separate-bridge-token',
             bridge_url=bridge_url,
             dry_run=True,
             reply_grace_s=0.05,
@@ -122,10 +125,19 @@ class PowerDaemonTests(unittest.TestCase):
         )
         srv, base = self._start_daemon(coord)
         try:
+            # Bridge token must NOT be accepted by the power daemon
+            code, _ = self._req(
+                'POST',
+                f'{base}/api/power/shutdown',
+                headers={'Authorization': 'Bearer separate-bridge-token'},
+                body=b'{}',
+            )
+            self.assertEqual(code, 401)
+
             code, resp = self._req(
                 'POST',
                 f'{base}/api/power/shutdown',
-                headers={'Authorization': 'Bearer test-secret-token'},
+                headers={'Authorization': 'Bearer dedicated-power-token'},
                 body=json.dumps({'reason': 'unit_test'}).encode(),
             )
             self.assertEqual(code, 200)
@@ -137,6 +149,7 @@ class PowerDaemonTests(unittest.TestCase):
                 time.sleep(0.05)
 
             self.assertTrue(bridge_state.stop_called)
+            self.assertEqual(bridge_state.last_stop_auth, 'Bearer separate-bridge-token')
             self.assertIn('bridge_stop_sent', coord.last_actions)
             self.assertIn('bridge_standstill_confirmed', coord.last_actions)
             self.assertIn('dry_run_stop_ros', coord.last_actions)

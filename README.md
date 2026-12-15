@@ -124,7 +124,8 @@ trackmate-power-switch/
 
 - **Boot-first NVS restore:** `restoreRelayFromNvsImmediate()` runs as line 1 of `setup()`, before `Serial` and before Wi-Fi. First boot / erased flash defaults relay **OPEN**.
 - **Never cut while motors are driving:** Before opening the relay (even on `hard_off`, unless `bypass_motor_check: true` is explicitly passed), the ESP32 polls `:8090/api/status`, sends authenticated `POST /api/stop` if `moving` / `navigating` / `recovering`, and waits up to 10 s for standstill (aborting if still moving). The Pi daemon repeats this check locally as defense-in-depth.
-- **Graceful shutdown + two-stage low-battery protection:** Requests `POST :8091/api/power/shutdown`, waits up to 60 s for both `:8090` and `:8091` heartbeats to stop, waits an extra **6 s** (`kPiHaltSettleMs`) for Pi 5 ext4 sync/halt, then opens the relay.
+- **Graceful shutdown + Wi-Fi-loss guard + two-stage low-battery protection:** Requests `POST :8091/api/power/shutdown` (dedicated `TRACKMATE_POWER_TOKEN`), waits for both `:8090` and `:8091` heartbeats to stop — **only counting heartbeat loss while Wi-Fi is connected**, after a `15 s` minimum wait and `2` consecutive unreachable polls (so an ESP32 Wi-Fi drop never looks like a halted Pi) — then waits an extra **6 s** (`kPiHaltSettleMs`) for Pi 5 ext4 sync/halt before opening the relay.
+  - **Idempotent / monotonic shutdown FSM:** Duplicate `off` commands during an active shutdown never reset the timer or clear `gShutdownIsLowBattery`.
   - **Normal `off` timeout (60 s):** Safe abort (`shutdown_timeout`, keeps relay closed to protect ext4; requires explicit `hard_off` override).
   - **Low-battery emergency timeout (2-stage):** At `60 s`, publishes `low_battery_shutdown_escalated` and retries `POST /api/power/shutdown`; if the Pi is still alive at **`180 s` (3 min)**, executes `low_battery_emergency_cut` and opens the relay to protect the 2S LiPo pack from irreversible deep discharge.
 - **OTA strictly gated & password-protected:** `ArduinoOTA` requires a non-empty, non-placeholder `OTA_PASSWORD` from gitignored `secrets.h` (`ArduinoOTA.setPassword(OTA_PASSWORD)`) AND is disabled (`ArduinoOTA.end()`) whenever the relay is closed or transitioning — an OTA reboot can never hard-cut a running Pi.
@@ -133,7 +134,7 @@ trackmate-power-switch/
 ### 4. Security & Trust Boundary
 
 - **Cloud MQTT broker is the command trust boundary:** TLS (`:8883` with verified Root CA PEM) + broker username/password authenticate the connection. The `"confirm": "FORCE_CUT"` field on `hard_off` is an **accidental-trigger guard**, not a separate authentication factor. Anyone with publish access to `trackmate/power/cmd` on your broker can send `on`, `off`, or `hard_off` — keep the HiveMQ/EMQX cluster private to your account, use separate broker credentials with topic ACLs per device, and keep `secrets.h` out of Git.
-- **LAN HTTP shutdown (`:8091`) is fail-closed:** `trackmate_power_daemon.py` rejects all `POST /api/power/shutdown` calls with `503` if no token file is configured and `401` on token mismatch (`hmac.compare_digest`).
+- **LAN HTTP shutdown (`:8091`) is fail-closed with a dedicated token:** `trackmate_power_daemon.py` uses its own `/etc/trackmate/power_token` (`TRACKMATE_POWER_TOKEN`), separate from the ROS bridge token (`TRACKMATE_API_TOKEN`) to limit blast radius if one leaks. Rejects all `POST /api/power/shutdown` calls with `503` if unconfigured and `401` on token mismatch (`hmac.compare_digest`).
 - **LAN OTA (`ArduinoOTA`) is double-gated:** Requires both relay **OPEN** and a real `OTA_PASSWORD` (refuses to start if left blank or at `REPLACE_WITH_OTA_PASSWORD`).
 
 ---
