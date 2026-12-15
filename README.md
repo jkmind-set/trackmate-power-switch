@@ -115,17 +115,26 @@ trackmate-power-switch/
 - **Chosen:** **Dedicated host-side Python stdlib `systemd` service** (`pi/trackmate_power_daemon.py` on port `8091`), **not** directly inside `trackmate_api`.
 - **Why:**
   1. **Docker boundary:** `trackmate_api` (`:8090`) runs inside the `MentorPi` Docker container as `ubuntu`. Giving a Docker container host `shutdown` capability requires mounting host D-Bus/systemd sockets or storing host SSH keys inside Docker — unnecessary privilege expansion.
-  2. **Strict least privilege:** Running on the Pi 5 host as `pi` allows a single-line `/etc/sudoers.d/trackmate-poweroff` entry scoped strictly to `/usr/sbin/shutdown -h now`. Clean ROS teardown runs via `docker exec -u ubuntu MentorPi /home/ubuntu/.stop_ros.sh` (which `pi` can run via the `docker` group with **no** `sudo`).
-  3. **Fault isolation:** Even if ROS 2 or Docker freezes, the host power daemon on `:8091` remains alive so the ESP32 can still gracefully halt the OS instead of hard-cutting power.
-  4. **Zero churn on existing repos:** Requires zero edits to `trackmate-ros2` during preparation.
+  2. **Strict least privilege & user alignment:** Runs directly on the Pi 5 host as `User=pi` (`pi/trackmate-power-daemon.service`), matching the single-line `pi ALL=(root) NOPASSWD: /usr/sbin/shutdown -h now` rule in `pi/sudoers.trackmate-poweroff`. Container user `ubuntu` is used **only** inside `docker exec -u ubuntu MentorPi python3 -c ...` (invoked by `pi` via the `docker` group with no `sudo`).
+  3. **Immune to factory `.stop_ros.sh` regressions:** The daemon runs a built-in self-safe Python ROS teardown inside `MentorPi` (skipping PID 1, itself, `ros2-daemon`, and `/ros_robot_controller/button`) rather than relying on `/home/ubuntu/.stop_ros.sh` — so it stays safe even if the `MentorPi` container is ever recreated from Hiwonder's stock image.
+  4. **Fault isolation:** Even if ROS 2 or Docker freezes, the host power daemon on `:8091` remains alive so the ESP32 can still gracefully halt the OS instead of hard-cutting power.
+  5. **Zero churn on existing repos:** Requires zero edits to `trackmate-ros2` during preparation.
 
 ### 3. Safety Invariants Built Into Firmware & Pi Daemon
 
 - **Boot-first NVS restore:** `restoreRelayFromNvsImmediate()` runs as line 1 of `setup()`, before `Serial` and before Wi-Fi. First boot / erased flash defaults relay **OPEN**.
 - **Never cut while motors are driving:** Before opening the relay (even on `hard_off`, unless `bypass_motor_check: true` is explicitly passed), the ESP32 polls `:8090/api/status`, sends authenticated `POST /api/stop` if `moving` / `navigating` / `recovering`, and waits up to 10 s for standstill (aborting if still moving). The Pi daemon repeats this check locally as defense-in-depth.
-- **Graceful shutdown + halt settle:** Requests `POST :8091/api/power/shutdown`, waits up to 60 s for both `:8090` and `:8091` heartbeats to stop, waits an extra **6 s** (`kPiHaltSettleMs`) for Pi 5 ext4 sync/halt, then opens the relay. If still alive at 60 s, defaults to **safe abort** (`shutdown_timeout`, keeps relay closed) unless explicit `{"cmd":"hard_off","confirm":"FORCE_CUT"}` is sent.
-- **OTA strictly gated:** `ArduinoOTA` is disabled (`ArduinoOTA.end()`) whenever the relay is closed or transitioning — an OTA reboot can never hard-cut a running Pi.
+- **Graceful shutdown + two-stage low-battery protection:** Requests `POST :8091/api/power/shutdown`, waits up to 60 s for both `:8090` and `:8091` heartbeats to stop, waits an extra **6 s** (`kPiHaltSettleMs`) for Pi 5 ext4 sync/halt, then opens the relay.
+  - **Normal `off` timeout (60 s):** Safe abort (`shutdown_timeout`, keeps relay closed to protect ext4; requires explicit `hard_off` override).
+  - **Low-battery emergency timeout (2-stage):** At `60 s`, publishes `low_battery_shutdown_escalated` and retries `POST /api/power/shutdown`; if the Pi is still alive at **`180 s` (3 min)**, executes `low_battery_emergency_cut` and opens the relay to protect the 2S LiPo pack from irreversible deep discharge.
+- **OTA strictly gated & password-protected:** `ArduinoOTA` requires a non-empty, non-placeholder `OTA_PASSWORD` from gitignored `secrets.h` (`ArduinoOTA.setPassword(OTA_PASSWORD)`) AND is disabled (`ArduinoOTA.end()`) whenever the relay is closed or transitioning — an OTA reboot can never hard-cut a running Pi.
 - **Low-battery protection:** Configurable warn (`20%`) and graceful shutdown (`15%`) thresholds with `30 s` debounce (ignores motor inrush voltage sag), suppressed while `charging == true`, and ignores `battery_stale: true`. Supports ADC1, Bridge, or Auto modes.
+
+### 4. Security & Trust Boundary
+
+- **Cloud MQTT broker is the command trust boundary:** TLS (`:8883` with verified Root CA PEM) + broker username/password authenticate the connection. The `"confirm": "FORCE_CUT"` field on `hard_off` is an **accidental-trigger guard**, not a separate authentication factor. Anyone with publish access to `trackmate/power/cmd` on your broker can send `on`, `off`, or `hard_off` — keep the HiveMQ/EMQX cluster private to your account, use separate broker credentials with topic ACLs per device, and keep `secrets.h` out of Git.
+- **LAN HTTP shutdown (`:8091`) is fail-closed:** `trackmate_power_daemon.py` rejects all `POST /api/power/shutdown` calls with `503` if no token file is configured and `401` on token mismatch (`hmac.compare_digest`).
+- **LAN OTA (`ArduinoOTA`) is double-gated:** Requires both relay **OPEN** and a real `OTA_PASSWORD` (refuses to start if left blank or at `REPLACE_WITH_OTA_PASSWORD`).
 
 ---
 
@@ -180,7 +189,7 @@ Once hardware bench tests pass, here are the minimal, clean integrations propose
 1. **Voltage source (`kAdcOnly` vs `kBridgeOnly` vs `kAuto`)**: Depends on whether the Aideepen board breaks out an ADC1 pin (`GPIO1`–`GPIO10`). If no ADC1 pin is exposed, `kBridgeOnly` works with zero soldering (monitors battery while TrackMate is ON, though standby drain while OFF won't be metered).
 2. **Standby power budget (`WIFI_PS_MIN_MODEM` vs `WIFI_PS_MAX_MODEM` vs deep-sleep polling)**: Decide based on Test 8's measured mA and days-to-flat calculation (and whether any always-on board power LEDs should be desoldered).
 3. **Cloud MQTT broker choice**: HiveMQ Cloud Free (up to 100 devices, 10 GB/mo, TLS 8883) vs EMQX Cloud Serverless — both work with `secrets.h` out of the box; pick one and paste its Root CA PEM.
-4. **60 s shutdown timeout behavior (`kAbortOnShutdownTimeout`)**: Currently defaults to `true` (safe abort — keep relay closed and alert user to avoid ext4 corruption). Confirm if you want to keep safe-abort or allow automatic force-cut on low-battery emergency only.
+4. **Low-battery hard-cut timer (`kLowBatteryHardCutTimeoutMs = 180000`)**: Currently escalates a stuck low-battery shutdown at `60 s` and hard-cuts at `3 minutes` to protect the 2S LiPo pack (normal user `off` still safe-aborts at `60 s`). Confirm whether `3 minutes` feels right after testing Pi 5 shutdown time on the bench.
 5. **ESP32 reboot glitch mitigation**: If Bench Test 2 shows the non-latching relay opens long enough on an ESP32 reset to brown-out the Pi 5, decide whether to accept that (rare event) or add hold-up capacitance / hardware keep-alive later.
 6. **Charging while relay is OPEN**: Verify on TrackMate whether the battery charger port connects upstream of TrackMate's SM-2P battery socket (on the battery pack / BMS side) or on TrackMate's controller board — if on the controller board, the relay must be CLOSED to charge through the board's barrel jack!
 

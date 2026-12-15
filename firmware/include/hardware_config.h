@@ -105,9 +105,16 @@ constexpr uint32_t kPiShutdownTimeoutMs = 60000;
 // finishes syncing filesystems and halting before the relay cuts battery power.
 constexpr uint32_t kPiHaltSettleMs = 6000;
 
-// If true, timeout at 60s keeps relay CLOSED and alerts over MQTT (safest for
-// filesystem integrity; user can issue explicit hard_off override).
+// If true, a normal user-requested shutdown that times out at 60s keeps relay
+// CLOSED and alerts over MQTT (safest for filesystem integrity; user can issue
+// explicit hard_off override).
 constexpr bool kAbortOnShutdownTimeout = true;
+
+// Second-stage pack protection: if a LOW-BATTERY shutdown is still stuck after
+// 60s, escalate and hard-cut the relay at 3 minutes (180s) to save the 2S LiPo
+// pack from irreversible over-discharge. (A damaged/flat 2S pack is worse than
+// an unclean ext4 shutdown.)
+constexpr uint32_t kLowBatteryHardCutTimeoutMs = 180000;
 
 // HTTP client timeouts on local LAN.
 constexpr uint16_t kHttpTimeoutMs = 2000;

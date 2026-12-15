@@ -134,7 +134,9 @@
    - **Pass:** Charging suppresses shutdown!
 4. Hold mock at `battery_pct: 14, charging: false` for > 35 s.
    - **Pass:** Triggers `low_battery_shutdown` and runs full graceful shutdown sequence.
-5. Mock `battery_stale: true` with `battery_pct: 10`.
+5. **Two-stage low-battery emergency cutoff test:** Keep mock/dry-run daemon alive after `low_battery_shutdown` starts.
+   - **Pass:** At `60 s`, publishes `low_battery_shutdown_escalated` and retries `POST /api/power/shutdown`; at `180 s` (3 min), publishes `low_battery_emergency_cut` and opens the relay to protect the 2S LiPo pack from deep discharge.
+6. Mock `battery_stale: true` with `battery_pct: 10`.
    - **Pass:** Ignored completely (never shuts down on stale telemetry).
 
 ### Path B — ADC1 Divider Mode (`100k / 33k`, if board breaks out ADC1)

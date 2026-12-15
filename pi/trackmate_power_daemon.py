@@ -35,9 +35,42 @@ DEFAULT_PORT = 8091
 DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8090'
 DEFAULT_TOKEN_FILE = '/etc/trackmate/power_token'
 DEFAULT_CONTAINER = 'MentorPi'
-DEFAULT_STOP_ROS_SCRIPT = '/home/ubuntu/.stop_ros.sh'
 DEFAULT_SHUTDOWN_CMD = ('sudo', '-n', '/usr/sbin/shutdown', '-h', 'now')
 MAX_BODY_BYTES = 16384
+
+# Self-safe ROS 2 teardown executed inside the MentorPi container as `ubuntu`.
+# Avoids calling `/home/ubuntu/.stop_ros.sh` directly because the stock Hiwonder
+# image shipped a self-killing `ps aux | grep ros | kill -9` one-liner that can
+# reappear if the container is ever recreated.
+SELF_SAFE_ROS_STOP_PY = (
+    'import glob, os, signal, time\n'
+    'me = {1, os.getpid(), os.getppid()}\n'
+    'pids = []\n'
+    'for p in os.listdir("/proc"):\n'
+    '    if not p.isdigit() or int(p) in me:\n'
+    '        continue\n'
+    '    try:\n'
+    '        c = open(f"/proc/{p}/cmdline", "rb").read().decode("utf-8", "ignore")\n'
+    '    except OSError:\n'
+    '        continue\n'
+    '    if any(k in c for k in ("/opt/ros/", "/home/ubuntu/ros2_ws/", "/home/ubuntu/third_party_ros2/"))'
+    ' and "ros2-daemon" not in c and "/ros_robot_controller/button" not in c:\n'
+    '        pids.append(int(p))\n'
+    'for sig, delay in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0.5)):\n'
+    '    alive = [p for p in pids if os.path.exists(f"/proc/{p}")]\n'
+    '    for p in alive:\n'
+    '        try:\n'
+    '            os.kill(p, sig)\n'
+    '        except OSError:\n'
+    '            pass\n'
+    '    if alive:\n'
+    '        time.sleep(delay)\n'
+    'for f in glob.glob("/dev/shm/fastrtps_*"):\n'
+    '    try:\n'
+    '        os.remove(f)\n'
+    '    except OSError:\n'
+    '        pass\n'
+)
 
 log = logging.getLogger('trackmate-power-daemon')
 
@@ -91,7 +124,6 @@ class ShutdownCoordinator:
         token: str,
         bridge_url: str = DEFAULT_BRIDGE_URL,
         container_name: str = DEFAULT_CONTAINER,
-        stop_ros_script: str = DEFAULT_STOP_ROS_SCRIPT,
         shutdown_cmd: tuple[str, ...] = DEFAULT_SHUTDOWN_CMD,
         dry_run: bool = False,
         standstill_timeout_s: float = 5.0,
@@ -101,7 +133,6 @@ class ShutdownCoordinator:
         self.token = token
         self.bridge_url = bridge_url.rstrip('/')
         self.container_name = container_name
-        self.stop_ros_script = stop_ros_script
         self.shutdown_cmd = shutdown_cmd
         self.dry_run = dry_run
         self.standstill_timeout_s = standstill_timeout_s
@@ -194,10 +225,15 @@ class ShutdownCoordinator:
             '-u',
             'ubuntu',
             self.container_name,
-            self.stop_ros_script,
+            'python3',
+            '-c',
+            SELF_SAFE_ROS_STOP_PY,
         ]
         if self.dry_run:
-            log.info('[DRY-RUN] Would run: %s', ' '.join(cmd))
+            log.info(
+                '[DRY-RUN] Would run self-safe Python ROS teardown in container %s',
+                self.container_name,
+            )
             self._record('dry_run_stop_ros')
             return
         try:

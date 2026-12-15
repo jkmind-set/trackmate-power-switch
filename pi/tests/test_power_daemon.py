@@ -147,6 +147,11 @@ class PowerDaemonTests(unittest.TestCase):
             bridge_srv.shutdown()
             bridge_srv.server_close()
 
+    def test_inline_ros_teardown_script_is_valid_python(self):
+        compile(daemon.SELF_SAFE_ROS_STOP_PY, '<self_safe_ros_stop>', 'exec')
+        self.assertIn('os.getpid()', daemon.SELF_SAFE_ROS_STOP_PY)
+        self.assertIn('/ros_robot_controller/button', daemon.SELF_SAFE_ROS_STOP_PY)
+
 
 if __name__ == '__main__':
     unittest.main()

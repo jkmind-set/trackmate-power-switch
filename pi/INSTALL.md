@@ -10,10 +10,16 @@ TrackMate's existing ROS 2 HTTP bridge (`trackmate_api` on port `8090`) runs **i
 - Extending `trackmate_api` directly to halt the Pi would require punching through container isolation (mounting the host D-Bus/systemd socket, giving Docker SSH keys to the host, or running privileged).
 - Running a tiny, zero-dependency Python stdlib daemon (`trackmate-power-daemon` on port `8091`) directly on the Raspberry Pi 5 host avoids container privilege escalation, keeps `sudoers` scoped to **one exact command** (`/usr/sbin/shutdown -h now`), and remains reachable even if Docker or ROS 2 hangs.
 
-## Prerequisites on TrackMate Pi 5
+## User Alignment & Prerequisites on TrackMate Pi 5
 
-- User `pi` is in the `docker` group (already true on MentorPi Pi 5 host) so `docker exec -u ubuntu MentorPi /home/ubuntu/.stop_ros.sh` runs without `sudo`.
-- `/usr/sbin/shutdown` exists (verify with `which shutdown`; adjust `sudoers.trackmate-poweroff` and `DEFAULT_SHUTDOWN_CMD` if your distro uses `/sbin/shutdown` without a `/usr/sbin` symlink).
+- **Daemon user vs container user**:
+  - The daemon runs **on the Pi 5 host** as `User=pi` (`trackmate-power-daemon.service`), matching the exact `pi ALL=(root) NOPASSWD: /usr/sbin/shutdown -h now` rule in `sudoers.trackmate-poweroff` (and matching `trackmate-house-nav.service`).
+  - `ubuntu` exists **only inside the `MentorPi` Docker container** and is used solely via `docker exec -u ubuntu MentorPi python3 -c ...` for the built-in self-safe ROS teardown (it does **not** depend on `/home/ubuntu/.stop_ros.sh`, avoiding any risk of reverting to Hiwonder's factory self-killing `grep ros` script if the container is ever rebuilt).
+- Verify before installing:
+  ```bash
+  id pi                # confirm `pi` is in the `docker` group
+  which shutdown       # confirm `/usr/sbin/shutdown` (update sudoers + daemon if `/sbin/shutdown`)
+  ```
 
 ## Install Steps (When Ready)
 

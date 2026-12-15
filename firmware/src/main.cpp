@@ -74,6 +74,8 @@ static PowerState gFsmState = PowerState::kRelayOpen;
 static bool gOtaActive = false;
 static bool gNtpConfigured = false;
 static bool gPendingHardOff = false;
+static bool gShutdownIsLowBattery = false;
+static bool gLowBattEscalatedSent = false;
 static bool gLowBattWarnSent = false;
 static bool gLowBattShutdownTriggered = false;
 
@@ -176,6 +178,8 @@ static void setRelayState(bool closed, const char* reason) {
   gFsmState = closed ? PowerState::kRelayClosed : PowerState::kRelayOpen;
   gFsmEnteredAtMs = millis();
   gPendingHardOff = false;
+  gShutdownIsLowBattery = false;
+  gLowBattEscalatedSent = false;
 
   if (!closed) {
     gLowBattShutdownTriggered = false;
@@ -208,6 +212,12 @@ static void startOtaIfAllowed() {
     return;
   }
   if (gOtaActive) return;
+
+  const String otaPass = OTA_PASSWORD;
+  if (otaPass.isEmpty() || otaPass == "REPLACE_WITH_OTA_PASSWORD") {
+    Serial.println("[OTA] Disabled: set a non-placeholder OTA_PASSWORD in secrets.h");
+    return;
+  }
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
@@ -418,7 +428,10 @@ static bool isTrackMateDriving() {
 // Graceful Shutdown & Safety State Machine
 // ----------------------------------------------------------------------------
 
-static void beginGracefulShutdown(const char* reason, bool hardCutAfterStop = false) {
+static void beginGracefulShutdown(
+    const char* reason,
+    bool hardCutAfterStop = false,
+    bool isLowBattery = false) {
   if (!gRelayClosed) {
     Serial.println("[FSM] Shutdown requested but relay is already OPEN");
     publishState();
@@ -426,6 +439,8 @@ static void beginGracefulShutdown(const char* reason, bool hardCutAfterStop = fa
   }
 
   gPendingHardOff = hardCutAfterStop;
+  gShutdownIsLowBattery = isLowBattery;
+  gLowBattEscalatedSent = false;
   publishEvent("shutdown_started", reason);
 
   // Always check bridge nav state first — NEVER open relay while motors drive.
@@ -458,6 +473,15 @@ static void beginGracefulShutdown(const char* reason, bool hardCutAfterStop = fa
       publishState();
       return;
     }
+    if (isLowBattery) {
+      Serial.println(
+          "[FSM] Low-battery shutdown POST failed — entering wait/retry with 180s emergency cutoff");
+      publishEvent("shutdown_rejected", "Low-battery: retrying shutdown; 180s hard-cut armed");
+      gFsmState = PowerState::kWaitingPiShutdown;
+      gFsmEnteredAtMs = millis();
+      publishState();
+      return;
+    }
     Serial.println("[FSM] Shutdown POST rejected/failed — keeping relay CLOSED");
     publishEvent("shutdown_rejected", "Check Pi power daemon & Bearer token");
     return;
@@ -478,7 +502,7 @@ static void stepShutdownFsm() {
       if (gPendingHardOff) {
         setRelayState(false, "hard_off_after_standstill");
         publishEvent("shutdown_complete", "hard_off");
-      } else if (requestPiHostShutdown()) {
+      } else if (requestPiHostShutdown() || gShutdownIsLowBattery) {
         gFsmState = PowerState::kWaitingPiShutdown;
         gFsmEnteredAtMs = now;
         publishState();
@@ -515,7 +539,26 @@ static void stepShutdownFsm() {
     }
 
     if (elapsed >= kPiShutdownTimeoutMs) {
-      if (kAbortOnShutdownTimeout) {
+      if (gShutdownIsLowBattery) {
+        if (!gLowBattEscalatedSent) {
+          gLowBattEscalatedSent = true;
+          Serial.println(
+              "[FSM] Low-battery shutdown still waiting at 60s — retrying POST; will hard-cut at 180s to protect pack");
+          publishEvent(
+              "low_battery_shutdown_escalated",
+              "Pi still alive at 60s; will emergency hard-cut at 180s to protect 2S pack");
+          requestPiHostShutdown();
+        }
+        if (elapsed >= kLowBatteryHardCutTimeoutMs) {
+          if (isTrackMateDriving()) {
+            sendBridgeStop();
+            delay(300);
+          }
+          Serial.println("[FSM] Low-battery 180s emergency cutoff — opening relay to save 2S pack!");
+          publishEvent("low_battery_emergency_cut", "Opened relay at 180s to prevent pack over-discharge");
+          setRelayState(false, "low_battery_emergency_cut");
+        }
+      } else if (kAbortOnShutdownTimeout) {
         Serial.println("[FSM] Pi shutdown timed out (60s) — keeping relay CLOSED (safe abort)");
         gFsmState = PowerState::kRelayClosed;
         publishEvent("shutdown_timeout", "Pi still alive at 60s; use explicit hard_off if needed");
@@ -571,7 +614,7 @@ static void evaluateLowBattery() {
         Serial.printf("[BATT] Sustained <= %d%% (%d%%) — starting graceful shutdown!\n",
                       kLowBatteryShutdownPct, gBattery.pct);
         publishEvent("low_battery_shutdown", "Sustained below shutdown threshold");
-        beginGracefulShutdown("low_battery");
+        beginGracefulShutdown("low_battery", false, true);
       } else if (!gRelayClosed) {
         publishEvent("low_battery_standby", "Pack critically low while TrackMate is OFF");
       }
